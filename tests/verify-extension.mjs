@@ -2499,7 +2499,7 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
       setTimeout,
       clearTimeout,
       console,
-      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      getComputedStyle: envOpts.getComputedStyle || (() => ({ display: 'block', visibility: 'visible', opacity: '1' })),
       addEventListener: (type, fn) => {
         if (!winListeners.has(type)) winListeners.set(type, new Set());
         winListeners.get(type).add(fn);
@@ -4010,7 +4010,135 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
   assert.equal(hpDoc.getElementById('popupChatSessionBanner').hidden, true);
   assert.ok(hpDoc.getElementById('popupChatList').querySelector('.chat-empty-state'));
 
-  return 'In-place replace, below-fold/scroll/dynamic DOM, Sider AI Sidebar, 4-Tab Popup/SidePanel & Codex Integration passed';
+  // Synthetic SVG regression: keep actual font/layout assertions in the browser fixture.
+  const svgDoc = createDomEnvironment().doc;
+  const svgEl = (tag, attrs = {}, text = '') => {
+    const el = svgDoc.createElement(tag);
+    el.namespaceURI = 'http://www.w3.org/2000/svg';
+    el.localName = tag;
+    for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+    if (text) el.append(text);
+    el.after = (node) => el.parentElement.insertBefore(node, el.nextSibling);
+    el.getBBox = () => tag === 'rect' ? { x: 0, y: 0, width: 150, height: 75 } :
+      { x: 10, y: Number(el.getAttribute('y')) - 10, width: el.textContent.length * 6, height: 10 };
+    return el;
+  };
+  svgDoc.createTreeWalker = (root) => {
+    const nodes = [];
+    const collect = (node) => {
+      if (node.nodeType === 3) nodes.push(node);
+      else node.childNodes.forEach(collect);
+    };
+    collect(root);
+    return { nextNode: () => nodes.shift() || null };
+  };
+  const wide = svgEl('svg', { 'aria-hidden': 'true' });
+  const narrow = svgEl('svg');
+  narrow.hidden = true;
+  const parent = svgDoc.createElement('section');
+  parent.append(wide, narrow);
+  svgDoc.body.append(parent);
+  const wideTitle = svgEl('text', { x: 10, y: 15 }, 'A change');
+  const narrowTitle = svgEl('text', { x: 10, y: 15 }, 'A change');
+  const linkedLine = svgEl('text', { x: 10, y: 32 }, 'Reviewed by');
+  const linkedLine2 = svgEl('text', { x: 10, y: 45 }, 'a person');
+  const defs = svgEl('defs');
+  defs.append(svgEl('text', { y: 15 }, 'Definition'));
+  wide.append(svgEl('rect'), wideTitle, linkedLine, linkedLine2, defs,
+    svgEl('path'), svgEl('text', { y: 15, translate: 'no' }, 'Never send'));
+  narrow.append(narrowTitle, svgEl('text', { y: 15, class: 'notranslate' }, 'Never send either'));
+  const svgRequests = [];
+  const svgHooks = {};
+  let blockSvgBatch;
+  let onSvgMutation;
+  const svgTranslator = createDomTranslatorInVm(svgDoc, async (message) => {
+    const requests = message.payload.texts;
+    svgRequests.push(...requests);
+    if (blockSvgBatch) await blockSvgBatch;
+    const entries = {
+      'A change': '代码修改',
+      'Reviewed by a person': '人工审核',
+      'A nested label': '图内标签',
+      'A new label': '译'.repeat(200)
+    };
+    return { ok: true, data: { translations: requests.map((t) => entries[t] || t) } };
+  }, {
+    hooks: svgHooks,
+    getComputedStyle: (el) => ({ fontSize: el === wideTitle || el === narrowTitle ? '14px' : '12px' }),
+    MutationObserver: class {
+      constructor(callback) { onSvgMutation = callback; }
+      observe() {}
+      disconnect() {}
+    }
+  });
+  const waitFor = async (predicate, message) => {
+    for (let i = 0; i < 100 && !predicate(); i += 1) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(predicate(), message);
+  };
+  try {
+    svgTranslator.togglePage();
+    await waitFor(() => wideTitle.textContent === '代码修改', 'Visible SVG should translate');
+    assert.equal(linkedLine.textContent + linkedLine2.textContent, '人工审核');
+    assert.equal(narrowTitle.textContent, 'A change');
+    assert.deepEqual(svgRequests.sort(), ['A change', 'Reviewed by a person']);
+
+    narrow.hidden = false;
+    wide.hidden = true;
+    svgHooks.dispatchWindowEvent('resize');
+    await waitFor(() => narrowTitle.textContent === '代码修改', 'Responsive SVG should reuse cache');
+    assert.equal(wideTitle.textContent, 'A change');
+    assert.equal(svgRequests.length, 2);
+    svgTranslator.setMode({ displayMode: 'bilingual' });
+    assert.equal(narrowTitle.textContent, 'A change');
+    assert.match(svgDoc.querySelector('.wt-svg-legend').textContent, /A change → 代码修改/);
+
+    const dynamic = svgEl('svg');
+    const nestedText = svgEl('text', { y: 15 });
+    const span = svgEl('tspan');
+    span.append(svgEl('tspan', {}, 'A nested label'));
+    nestedText.append(span);
+    const longText = svgEl('text', { y: 30 }, 'A new label');
+    dynamic.append(nestedText, longText);
+    parent.append(dynamic);
+    onSvgMutation([{ type: 'childList', target: parent, addedNodes: [dynamic], removedNodes: [] }]);
+    await waitFor(() => svgDoc.querySelectorAll('.wt-svg-legend').length === 2, 'Dynamic SVG gets a legend');
+    assert.equal(svgRequests.filter((s) => s === 'A nested label').length, 1);
+    assert.equal(svgRequests.filter((s) => s === 'A new label').length, 1);
+    svgTranslator.setMode({ displayMode: 'replace' });
+    assert.equal(svgDoc.querySelectorAll('.wt-svg-legend').length, 1, 'Oversized text falls back atomically');
+    assert.equal(nestedText.textContent, 'A nested label');
+    assert.equal(longText.textContent, 'A new label');
+    assert.equal(narrowTitle.textContent, '代码修改');
+    svgTranslator.togglePage();
+    assert.equal(narrowTitle.textContent, 'A change');
+    assert.equal(svgDoc.querySelectorAll('.wt-svg-legend').length, 0);
+    assert.equal(nestedText.children[0], span);
+
+    // A resize during the first request must neither send the same label twice
+    // nor apply the old wide diagram's completion to the hidden DOM.
+    let release;
+    blockSvgBatch = new Promise((resolve) => { release = resolve; });
+    wide.hidden = false;
+    narrow.hidden = true;
+    dynamic.hidden = true;
+    wideTitle.textContent = narrowTitle.textContent = 'Fresh title';
+    svgTranslator.togglePage();
+    await waitFor(() => svgRequests.includes('Fresh title'), 'First layout requested label');
+    wide.hidden = true;
+    narrow.hidden = false;
+    svgHooks.dispatchWindowEvent('resize');
+    await waitFor(() => svgTranslator.getStatus().loadingCount === 1, 'Visible copy waits for shared response');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(svgRequests.filter((s) => s === 'Fresh title').length, 1);
+    release();
+    await waitFor(() => svgTranslator.getStatus().translatedCount === 1, 'Visible copy receives response');
+    assert.equal(svgRequests.filter((s) => s === 'Fresh title').length, 1);
+    assert.equal(wideTitle.textContent, 'Fresh title');
+  } finally {
+    svgTranslator.destroy();
+  }
+
+  return 'In-place replace, SVG layouts/modes/restore, dynamic DOM, Sider AI Sidebar, Popup/SidePanel & Codex Integration passed';
 });
 
 // ============================================================================

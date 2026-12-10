@@ -1852,3 +1852,8 @@
     transform: translateX(0);
   }
 }
+
+/* SVG legends keep labels paired without inserting HTML into the diagram. */
+.wt-svg-legend {
+  list-style: none !important;
+}
