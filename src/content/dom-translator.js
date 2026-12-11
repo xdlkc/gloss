@@ -255,8 +255,8 @@
       inner.y + inner.height <= outer.y + outer.height + slack;
   }
 
-  function collectSvgLabels(svg) {
-    const labels = [];
+  function collectSvgLabelCandidates(svg) {
+    const candidates = [];
     for (const el of svg.querySelectorAll('text')) {
       if (el.namespaceURI !== SVG_NS || el.closest('svg') !== svg ||
           isExcludedElement(el, SVG_SKIP_SELECTOR) || !isVisibleSvgElement(el)) continue;
@@ -268,6 +268,14 @@
             isExcludedElement(owner, SVG_SKIP_SELECTOR) || !isVisibleSvgElement(owner)) continue;
         nodes.push(node);
       }
+      if (nodes.length) candidates.push({ el, nodes });
+    }
+    return candidates;
+  }
+
+  function collectSvgLabels(candidates) {
+    const labels = [];
+    for (const { el, nodes } of candidates) {
       const source = nodes.map((node) => node.nodeValue).join('').replace(/\s+/g, ' ').trim();
       if (!isTranslatableText(source) || isSkippableCodeText(source)) continue;
       const nonblank = nodes.filter((node) => node.nodeValue.trim());
@@ -284,6 +292,14 @@
       labels.push({ el, source, nodes: nonblank, node: simple ? node : null });
     }
     return labels;
+  }
+
+  function sameSvgLabelCandidates(previous, current) {
+    // Compare node identities, not text. Our own translation can change a
+    // text node's value, including emptying an unused authored line.
+    return previous.length === current.length && previous.every((label, i) =>
+      label.el === current[i].el && label.nodes.length === current[i].nodes.length &&
+        label.nodes.every((node, j) => node === current[i].nodes[j]));
   }
 
   function groupSvgLabels(svg, labels) {
@@ -377,6 +393,7 @@
     let mutationDebounceTimer = null;
     let scrollThrottleTimer = null;
     let scrollThrottlePending = false;
+    let svgVisibilityCheckPending = false;
     let flushTimer = null;
     let dynamicTimers = [];
     let scrollListener = null;
@@ -935,6 +952,7 @@
         scrollThrottleTimer = null;
       }
       scrollThrottlePending = false;
+      svgVisibilityCheckPending = false;
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -1347,10 +1365,13 @@
       diagram.legend = legend;
     }
 
-    function scanSvgDiagrams(targetRunId) {
+    function scanSvgDiagrams(targetRunId, checkDescendants = false) {
       let tracked = 0;
       for (const [svg, diagram] of svgDiagrams) {
-        if (!diagram.dirty && isVisibleSvgElement(svg) && !isExcludedElement(svg, SVG_SKIP_SELECTOR)) continue;
+        if (!diagram.dirty && isVisibleSvgElement(svg) && !isExcludedElement(svg, SVG_SKIP_SELECTOR) &&
+            (!checkDescendants || sameSvgLabelCandidates(diagram.candidates, collectSvgLabelCandidates(svg)))) {
+          continue;
+        }
         resetSvgDiagram(diagram);
         svgDiagrams.delete(svg);
         tracked += 1;
@@ -1359,9 +1380,10 @@
       for (const svg of document.querySelectorAll('svg')) {
         if (svgDiagrams.has(svg) || svg.namespaceURI !== SVG_NS || isExcludedElement(svg, SVG_SKIP_SELECTOR) ||
             !isVisibleSvgElement(svg)) continue;
-        const labels = collectSvgLabels(svg);
+        const candidates = collectSvgLabelCandidates(svg);
+        const labels = collectSvgLabels(candidates);
         if (!labels.length) continue;
-        const diagram = { svg, groups: groupSvgLabels(svg, labels), written: new Map(), legend: null };
+        const diagram = { svg, candidates, groups: groupSvgLabels(svg, labels), written: new Map(), legend: null };
         svgDiagrams.set(svg, diagram);
         for (const group of diagram.groups) {
           Object.assign(group, { kind: 'svg', diagram, element: svg, sourceText: group.source, status: 'idle' });
@@ -1376,7 +1398,7 @@
       return tracked;
     }
 
-    function scanDynamicNodes(targetRunId) {
+    function scanDynamicNodes(targetRunId, checkSvgDescendants = false) {
       if (!isPageTranslated || targetRunId !== runId) return;
       const root = document.body || document.documentElement;
       if (!root) return;
@@ -1474,7 +1496,7 @@
         }
       }
 
-      newlyTracked += scanSvgDiagrams(targetRunId);
+      newlyTracked += scanSvgDiagrams(targetRunId, checkSvgDescendants);
       if (newlyTracked > 0) {
         emitStatus();
       }
@@ -1554,7 +1576,7 @@
           }
           mutationDebounceTimer = setTimeout(() => {
             mutationDebounceTimer = null;
-            scanDynamicNodes(targetRunId);
+            scanDynamicNodes(targetRunId, true);
           }, 80);
         });
 
@@ -1581,7 +1603,7 @@
       }
 
       if (typeof global.addEventListener === 'function') {
-        const runScrollSweep = () => {
+        const runScrollSweep = (checkSvgDescendants) => {
           if (!isPageTranslated || targetRunId !== runId) return;
           const queueSnapshot = pendingQueue.slice();
           for (let i = 0; i < queueSnapshot.length; i += 1) {
@@ -1592,27 +1614,30 @@
               promoteRecordToFront(rec, targetRunId);
             }
           }
-          scanDynamicNodes(targetRunId);
+          scanDynamicNodes(targetRunId, checkSvgDescendants);
         };
 
-        const handleScrollOrResize = () => {
+        const handleScrollOrResize = (checkSvgDescendants) => {
           if (!isPageTranslated || targetRunId !== runId) return;
           if (scrollThrottleTimer) {
             scrollThrottlePending = true;
+            svgVisibilityCheckPending ||= checkSvgDescendants;
             return;
           }
-          runScrollSweep();
+          runScrollSweep(checkSvgDescendants);
           scrollThrottleTimer = setTimeout(() => {
             scrollThrottleTimer = null;
             if (scrollThrottlePending) {
+              const checkSvgDescendants = svgVisibilityCheckPending;
               scrollThrottlePending = false;
-              runScrollSweep();
+              svgVisibilityCheckPending = false;
+              runScrollSweep(checkSvgDescendants);
             }
           }, 100);
         };
 
-        scrollListener = handleScrollOrResize;
-        resizeListener = handleScrollOrResize;
+        scrollListener = () => handleScrollOrResize(false);
+        resizeListener = () => handleScrollOrResize(true);
         global.addEventListener('scroll', scrollListener, { passive: true, capture: true });
         global.addEventListener('resize', resizeListener, { passive: true });
       }

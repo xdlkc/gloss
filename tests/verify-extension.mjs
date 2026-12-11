@@ -4063,6 +4063,8 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
     }
     const entries = {
       'A change': '代码修改',
+      'Wide view label': '宽屏标签',
+      'Narrow view label': '窄屏标签',
       'Keep this page alive': '正文已翻译',
       'Reviewed by a person': '人工审核',
       'A nested label': '图内标签',
@@ -4201,6 +4203,45 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
     svgTranslator.togglePage();
     await waitFor(() => svgTranslator.getStatus().translatedCount === 1, 'Toggle retries the failed page');
     assert.equal(svgTranslator.getStatus().errorCount, 0);
+
+    // A media query can switch descendant groups without changing the SVG
+    // root's visibility and without triggering a DOM mutation.
+    svgTranslator.restorePage();
+    narrow.hidden = true;
+    const responsive = svgEl('svg');
+    const wideGroup = svgEl('g'), narrowGroup = svgEl('g');
+    const wideChild = svgEl('text', { y: 15 }, 'Wide view label');
+    const narrowChild = svgEl('text', { y: 15 }, 'Narrow view label');
+    wideGroup.append(wideChild);
+    narrowGroup.append(narrowChild);
+    responsive.append(wideGroup, narrowGroup);
+    parent.append(responsive);
+    narrowGroup.hidden = true;
+    svgTranslator.translatePage();
+    await waitFor(() => wideChild.textContent === '宽屏标签', 'Wide group is translated');
+    assert.equal(svgRequests.filter((text) => text === 'Narrow view label').length, 0);
+
+    svgHooks.dispatchWindowEvent('scroll');
+    wideGroup.hidden = true;
+    narrowGroup.hidden = false;
+    svgHooks.dispatchWindowEvent('resize');
+    await waitFor(() => narrowChild.textContent === '窄屏标签', 'Resize discovers narrow group in same SVG');
+    assert.equal(wideChild.textContent, 'Wide view label');
+
+    svgTranslator.setMode({ displayMode: 'bilingual' });
+    assert.match(svgDoc.querySelector('.wt-svg-legend').textContent, /窄屏标签/);
+    wideGroup.hidden = false;
+    narrowGroup.hidden = true;
+    svgHooks.dispatchWindowEvent('resize');
+    await waitFor(() => svgDoc.querySelector('.wt-svg-legend')?.textContent.includes('宽屏标签'),
+      'Bilingual legend changes with the visible group');
+    assert.equal(svgDoc.querySelectorAll('.wt-svg-legend').length, 1);
+    assert.equal(svgRequests.filter((text) => text === 'Wide view label').length, 1);
+    assert.equal(svgRequests.filter((text) => text === 'Narrow view label').length, 1);
+    svgTranslator.restorePage();
+    assert.equal(wideChild.textContent, 'Wide view label');
+    assert.equal(narrowChild.textContent, 'Narrow view label');
+    assert.equal(svgDoc.querySelectorAll('.wt-svg-legend').length, 0);
   } finally {
     svgTranslator.destroy();
   }
