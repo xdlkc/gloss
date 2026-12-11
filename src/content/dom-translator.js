@@ -273,10 +273,41 @@
     return candidates;
   }
 
+  function svgLabelSource(el, nodes) {
+    let source = '';
+    let baseline = el.getAttribute('y')?.trim() || '0';
+    const entered = new Set();
+    for (const node of nodes) {
+      const ancestors = [];
+      for (let span = node.parentElement; span && span !== el; span = span.parentElement) {
+        if (span.localName === 'tspan' && !entered.has(span)) ancestors.push(span);
+      }
+      let lineBreak = false;
+      for (const span of ancestors.reverse()) {
+        entered.add(span);
+        const y = span.getAttribute('y')?.trim();
+        const dy = Number.parseFloat(span.getAttribute('dy'));
+        if (y) {
+          lineBreak ||= y !== baseline;
+          baseline = y;
+        }
+        // A horizontal reset plus a vertical shift is a new authored line;
+        // dx alone or an inline vertical adjustment is not a word boundary.
+        if (span.hasAttribute('x') && Number.isFinite(dy) && dy !== 0) {
+          lineBreak = true;
+          baseline = null;
+        }
+      }
+      if (source && lineBreak) source += ' ';
+      source += node.nodeValue;
+    }
+    return source.replace(/\s+/g, ' ').trim();
+  }
+
   function collectSvgLabels(candidates) {
     const labels = [];
     for (const { el, nodes } of candidates) {
-      const source = nodes.map((node) => node.nodeValue).join('').replace(/\s+/g, ' ').trim();
+      const source = svgLabelSource(el, nodes);
       if (!isTranslatableText(source) || isSkippableCodeText(source)) continue;
       const nonblank = nodes.filter((node) => node.nodeValue.trim());
       const node = nonblank.length === 1 ? nonblank[0] : null;

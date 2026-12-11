@@ -4065,8 +4065,11 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
       'A change': '代码修改',
       'Wide view label': '宽屏标签',
       'Narrow view label': '窄屏标签',
-      'Keep this page alive': '正文已翻译',
       'Reviewed by a person': '人工审核',
+      'Checked by a person': '人工审核',
+      'Autocorrect': '自动纠错',
+      'Second line third line': '后两行',
+      'Keep this page alive': '正文已翻译',
       'A nested label': '图内标签',
       'A new label': '译'.repeat(200)
     };
@@ -4242,6 +4245,33 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
     assert.equal(wideChild.textContent, 'Wide view label');
     assert.equal(narrowChild.textContent, 'Narrow view label');
     assert.equal(svgDoc.querySelectorAll('.wt-svg-legend').length, 0);
+
+    responsive.hidden = true;
+    // Adjacent tspans lack DOM whitespace here; their positions supply it.
+    // A style-only split within one word must not acquire a space.
+    const positioned = svgEl('svg');
+    const absolute = svgEl('text');
+    const firstSpan = svgEl('tspan', { x: 10, y: 20 }, 'Checked by');
+    const secondSpan = svgEl('tspan', { x: 10, y: 35 });
+    secondSpan.append(svgEl('tspan', {}, 'a person'));
+    absolute.append(firstSpan, secondSpan);
+    const relative = svgEl('text');
+    relative.append(svgEl('tspan', { x: 10, y: 50 }, 'Second line'),
+      svgEl('tspan', { x: 10, dy: '1.1em' }, 'third line'));
+    const inline = svgEl('text');
+    inline.append(svgEl('tspan', {}, 'Auto'), svgEl('tspan', { dx: 1 }, 'correct'));
+    positioned.append(absolute, relative, inline);
+    parent.append(positioned);
+    svgRequests.length = 0;
+    svgTranslator.translatePage({ displayMode: 'bilingual' });
+    await waitFor(() => svgDoc.querySelector('.wt-svg-legend')?.textContent.includes('自动纠错'),
+      'Inline spans keep the original word');
+    assert.ok(svgRequests.includes('Checked by a person'), 'Absolute position inserts a line boundary');
+    assert.ok(svgRequests.includes('Second line third line'), 'Relative position inserts a line boundary');
+    assert.ok(!svgRequests.includes('Checked bya person'));
+    assert.match(svgDoc.querySelector('.wt-svg-legend').textContent, /Checked by a person → 人工审核/);
+    svgTranslator.restorePage();
+    assert.equal(absolute.textContent, 'Checked bya person', 'Authored nodes and spaces remain unchanged');
   } finally {
     svgTranslator.destroy();
   }
