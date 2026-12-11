@@ -4050,13 +4050,20 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
   const svgRequests = [];
   const svgHooks = {};
   let blockSvgBatch;
+  let svgBatchFailure;
   let onSvgMutation;
   const svgTranslator = createDomTranslatorInVm(svgDoc, async (message) => {
     const requests = message.payload.texts;
     svgRequests.push(...requests);
-    if (blockSvgBatch) await blockSvgBatch;
+    if (blockSvgBatch) {
+      await blockSvgBatch;
+      if (svgBatchFailure === 'rejected') throw new Error('fixture rejected');
+      if (svgBatchFailure === 'failed') return { ok: false, error: 'fixture failed' };
+      if (svgBatchFailure === 'empty') return { ok: true, data: { translations: [] } };
+    }
     const entries = {
       'A change': '代码修改',
+      'Keep this page alive': '正文已翻译',
       'Reviewed by a person': '人工审核',
       'A nested label': '图内标签',
       'A new label': '译'.repeat(200)
@@ -4134,6 +4141,66 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
     await waitFor(() => svgTranslator.getStatus().translatedCount === 1, 'Visible copy receives response');
     assert.equal(svgRequests.filter((s) => s === 'Fresh title').length, 1);
     assert.equal(wideTitle.textContent, 'Fresh title');
+
+    // Keep one HTML translation active so retrying by switching layouts is
+    // in the same run (no toggle to clear the in-flight map for the test).
+    const sentinel = svgDoc.createElement('p');
+    sentinel.append('Keep this page alive');
+    parent.append(sentinel);
+    for (const failure of ['failed', 'rejected', 'empty']) {
+      svgTranslator.restorePage();
+      wide.hidden = true;
+      narrow.hidden = true;
+      svgTranslator.translatePage();
+      await waitFor(() => sentinel.textContent === '正文已翻译', 'HTML translation is ready');
+      const label = 'Pending label ' + failure;
+      const countRequests = () => svgRequests.filter((text) => text === label).length;
+      wideTitle.textContent = narrowTitle.textContent = label;
+      wide.hidden = false;
+      svgBatchFailure = failure;
+      blockSvgBatch = new Promise((resolve) => { release = resolve; });
+      onSvgMutation([{ type: 'attributes', target: wide }]);
+      await waitFor(() => countRequests() === 1, failure + ': first layout requested label');
+      wide.hidden = true;
+      narrow.hidden = false;
+      svgHooks.dispatchWindowEvent('resize');
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      assert.equal(svgTranslator.getStatus().loadingCount, 1);
+      assert.equal(countRequests(), 1, failure + ': visible copy shares the pending request');
+      release();
+      await waitFor(() => svgTranslator.getStatus().errorCount === 1,
+        failure + ': failed batch settles the visible copy as an error');
+      assert.equal(svgTranslator.getStatus().loadingCount, 0);
+      assert.equal(svgTranslator.getStatus().isTranslated, true);
+      assert.equal(narrowTitle.textContent, label);
+      blockSvgBatch = null;
+      narrow.hidden = true;
+      wide.hidden = false;
+      svgHooks.dispatchWindowEvent('resize');
+      await waitFor(() => countRequests() === 2 && svgTranslator.getStatus().translatedCount === 3,
+        failure + ': a newly visible copy starts a fresh request in the same run');
+      assert.equal(svgTranslator.getStatus().loadingCount, 0);
+      assert.equal(svgTranslator.getStatus().errorCount, 0);
+    }
+
+    // If an SVG is the whole page, automatic shutdown still reports the error
+    // and the next toggle retries instead of restoring an already failed run.
+    svgTranslator.restorePage();
+    sentinel.hidden = true;
+    wide.hidden = true;
+    narrow.hidden = false;
+    narrowTitle.textContent = 'Only diagram label';
+    blockSvgBatch = Promise.resolve();
+    svgBatchFailure = 'failed';
+    svgTranslator.translatePage();
+    await waitFor(() => svgTranslator.getStatus().errorCount === 1 &&
+      !svgTranslator.getStatus().isTranslated, 'All-SVG failure remains visible after automatic shutdown');
+    assert.equal(svgTranslator.getStatus().lastError, 'fixture failed');
+    assert.equal(svgTranslator.getStatus().loadingCount, 0);
+    blockSvgBatch = null;
+    svgTranslator.togglePage();
+    await waitFor(() => svgTranslator.getStatus().translatedCount === 1, 'Toggle retries the failed page');
+    assert.equal(svgTranslator.getStatus().errorCount, 0);
   } finally {
     svgTranslator.destroy();
   }

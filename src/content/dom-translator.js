@@ -1102,6 +1102,21 @@
         }
       }
 
+      // groupMap contains the live array of waiters, not just the records
+      // originally sent in this batch. Responsive copies can join during await.
+      function failGroup(records, message) {
+        for (const rec of records) {
+          rec.status = 'error';
+          rec.errorMessage = message;
+          renderAnyRecord(rec);
+        }
+      }
+
+      function failBatch(message) {
+        lastError = message;
+        for (const records of groupMap.values()) failGroup(records, message);
+      }
+
       try {
         const res = await sendMessage({
           type: 'TRANSLATE_BATCH',
@@ -1147,12 +1162,7 @@
               }
             } else {
               batchLastErr = '空译文';
-              for (let j = 0; j < recsInGroup.length; j += 1) {
-                const rec = recsInGroup[j];
-                rec.status = 'error';
-                rec.errorMessage = '空译文';
-                renderAnyRecord(rec);
-              }
+              failGroup(recsInGroup, batchLastErr);
             }
           }
 
@@ -1162,22 +1172,15 @@
             lastError = null;
           }
         } else {
-          const errMsg = (res && res.error) || '翻译请求失败';
-          lastError = errMsg;
-          for (let i = 0; i < uncached.length; i += 1) {
-            uncached[i].status = 'error';
-            uncached[i].errorMessage = errMsg;
-            renderAnyRecord(uncached[i]);
-          }
+          failBatch((res && res.error) || '翻译请求失败');
         }
       } catch (err) {
         if (targetRunId !== runId || !isPageTranslated) return;
-        const errMsg = err && err.message ? err.message : String(err);
-        lastError = errMsg;
-        for (let i = 0; i < uncached.length; i += 1) {
-          uncached[i].status = 'error';
-          uncached[i].errorMessage = errMsg;
-          renderAnyRecord(uncached[i]);
+        failBatch(err && err.message ? err.message : String(err));
+      } finally {
+        for (const [key, waiters] of svgLeaders) {
+          // A completed older run must not delete a new run's request.
+          if (svgInFlight.get(key) === waiters) svgInFlight.delete(key);
         }
       }
     }
@@ -1198,7 +1201,7 @@
           } else if (activeBatches === 0 && getTranslatedCount() === 0 && getErrorCount() > 0) {
             isPageTranslated = false;
             teardownObserver();
-            clearSvgDiagrams();
+            // Keep failed SVG records visible in status until restore or retry.
             restorePageLanguageGuards();
           }
 
