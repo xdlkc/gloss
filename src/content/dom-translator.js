@@ -15,7 +15,6 @@
     'kbd',
     'samp',
     'var',
-    'svg',
     'math',
     'textarea',
     'input',
@@ -151,7 +150,7 @@
 
       const el = node;
       const tag = el.tagName;
-      if (IGNORE_TEXT_NODES_IN.has(tag)) return;
+      if (el.namespaceURI === SVG_NS || IGNORE_TEXT_NODES_IN.has(tag)) return;
       if (
         el.classList &&
         (el.classList.contains('wt-translated-block') ||
@@ -177,10 +176,13 @@
   }
 
   function shouldSkipElement(el) {
-    if (!el || el.nodeType !== 1) return true;
+    if (!el || el.nodeType !== 1 || el.namespaceURI === SVG_NS || el.closest?.('svg')) return true;
+    return isExcludedElement(el);
+  }
+
+  function isExcludedElement(el, selector = SKIP_SELECTOR) {
     if (el.isContentEditable) return true;
-    if (!el.closest) return false;
-    const match = el.closest(SKIP_SELECTOR);
+    const match = el.closest?.(selector);
     if (!match) return false;
     if (
       typeof document !== 'undefined' &&
@@ -219,6 +221,187 @@
     return rect.bottom >= -marginPx && rect.top <= vh + marginPx;
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SVG_CONTENT_EXCLUSIONS = 'defs, style, script, title, desc, metadata, symbol, clipPath, mask, marker, pattern, filter, foreignObject';
+  const SVG_SKIP_SELECTOR = SKIP_SELECTOR + ', ' + SVG_CONTENT_EXCLUSIONS;
+
+  function isVisibleSvgElement(el) {
+    // aria-hidden on a diagram can just indicate that a figure caption is its accessible name.
+    for (let current = el; current; current = current.parentElement) {
+      if (!isElementVisible(current)) return false;
+      const style = global.getComputedStyle?.(current);
+      if (style && (style.opacity === '0' || style.contentVisibility === 'hidden' || style.visibility === 'collapse')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function svgBox(el) {
+    try {
+      const b = el.getBBox();
+      if ([b.x, b.y, b.width, b.height].every(Number.isFinite) && b.width > 0 && b.height > 0) {
+        return b;
+      }
+    } catch (_) {
+      // No measurable geometry: use the legend instead of guessing.
+    }
+    return null;
+  }
+
+  function containsSvgBox(outer, inner, slack = 0.5) {
+    return outer && inner && inner.x >= outer.x - slack && inner.y >= outer.y - slack &&
+      inner.x + inner.width <= outer.x + outer.width + slack &&
+      inner.y + inner.height <= outer.y + outer.height + slack;
+  }
+
+  function collectSvgLabelCandidates(svg) {
+    const candidates = [];
+    for (const el of svg.querySelectorAll('text')) {
+      if (el.namespaceURI !== SVG_NS || el.closest('svg') !== svg ||
+          isExcludedElement(el, SVG_SKIP_SELECTOR) || !isVisibleSvgElement(el)) continue;
+      const walker = document.createTreeWalker(el, 4); // SHOW_TEXT
+      const nodes = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const owner = node.parentElement;
+        if (owner.namespaceURI !== SVG_NS || !['text', 'tspan', 'textPath', 'a'].includes(owner.localName) ||
+            isExcludedElement(owner, SVG_SKIP_SELECTOR) || !isVisibleSvgElement(owner)) continue;
+        nodes.push(node);
+      }
+      if (nodes.length) candidates.push({ el, nodes });
+    }
+    return candidates;
+  }
+
+  function svgLabelSource(el, nodes) {
+    let source = '';
+    let baseline = el.getAttribute('y')?.trim() || '0';
+    const entered = new Set();
+    for (const node of nodes) {
+      const ancestors = [];
+      for (let span = node.parentElement; span && span !== el; span = span.parentElement) {
+        if (span.localName === 'tspan' && !entered.has(span)) ancestors.push(span);
+      }
+      let lineBreak = false;
+      for (const span of ancestors.reverse()) {
+        entered.add(span);
+        const y = span.getAttribute('y')?.trim();
+        const dy = Number.parseFloat(span.getAttribute('dy'));
+        if (y) {
+          lineBreak ||= y !== baseline;
+          baseline = y;
+        }
+        // A horizontal reset plus a vertical shift is a new authored line;
+        // dx alone or an inline vertical adjustment is not a word boundary.
+        if (span.hasAttribute('x') && Number.isFinite(dy) && dy !== 0) {
+          lineBreak = true;
+          baseline = null;
+        }
+      }
+      if (source && lineBreak) source += ' ';
+      source += node.nodeValue;
+    }
+    return source.replace(/\s+/g, ' ').trim();
+  }
+
+  function collectSvgLabels(candidates) {
+    const labels = [];
+    for (const { el, nodes } of candidates) {
+      const source = svgLabelSource(el, nodes);
+      if (!isTranslatableText(source) || isSkippableCodeText(source)) continue;
+      const nonblank = nodes.filter((node) => node.nodeValue.trim());
+      const node = nonblank.length === 1 ? nonblank[0] : null;
+      // A single run may be wrapped in plain tspans; preserve positioned and mixed runs via the legend.
+      let simple = Boolean(node) && !el.hasAttribute('textLength') &&
+        !el.hasAttribute('rotate') && !el.hasAttribute('transform');
+      for (let owner = node?.parentElement; simple && owner !== el; owner = owner.parentElement) {
+        simple = owner.localName === 'tspan' && owner.parentElement.children.length === 1 &&
+          !['x', 'y', 'dx', 'dy', 'rotate', 'textLength', 'transform'].some((attr) => owner.hasAttribute(attr));
+      }
+      if ((node?.parentElement === el && el.children.length) ||
+          el.querySelector('textPath, [translate="no"], .notranslate, .wt-ignore')) simple = false;
+      labels.push({ el, source, nodes: nonblank, node: simple ? node : null });
+    }
+    return labels;
+  }
+
+  function sameSvgLabelCandidates(previous, current) {
+    // Compare node identities, not text. Our own translation can change a
+    // text node's value, including emptying an unused authored line.
+    return previous.length === current.length && previous.every((label, i) =>
+      label.el === current[i].el && label.nodes.length === current[i].nodes.length &&
+        label.nodes.every((node, j) => node === current[i].nodes[j]));
+  }
+
+  function groupSvgLabels(svg, labels) {
+    const rects = [...svg.querySelectorAll('rect')]
+      .filter((el) => el.closest('svg') === svg && !el.closest(SVG_CONTENT_EXCLUSIONS) &&
+        !el.hasAttribute('transform') && isVisibleSvgElement(el))
+      .map((el) => ({ el, box: svgBox(el) })).filter(({ box }) => box)
+      .sort((a, b) => a.box.width * a.box.height - b.box.width * b.box.height);
+    const groups = [];
+    for (const label of labels) {
+      const { el } = label;
+      label.original = label.node?.nodeValue;
+      label.box = svgBox(el);
+      label.rect = label.node && rects.find((r) => r.el.parentElement === el.parentElement &&
+        containsSvgBox(r.box, label.box));
+      const style = global.getComputedStyle(el);
+      label.font = [style.fontFamily, style.fontSize, style.fontWeight, style.fontStyle,
+        style.letterSpacing, style.textAnchor, style.writingMode, style.direction].join('|');
+      const group = groups[groups.length - 1];
+      const previous = group && group.labels[group.labels.length - 1];
+      const gap = previous?.box && label.box ? label.box.y - previous.box.y : 0;
+      if (previous && label.rect && previous.rect === label.rect && previous.font === label.font &&
+          /[\p{L}\p{N},;:]$/u.test(previous.source) &&
+          previous.el.getAttribute('x') === el.getAttribute('x') &&
+          gap >= label.box.height * 0.8 && gap <= label.box.height * 1.6) {
+        group.labels.push(label);
+      } else {
+        groups.push({ labels: [label] });
+      }
+    }
+    for (const group of groups) group.source = group.labels.map((label) => label.source).join(' ');
+    return groups;
+  }
+
+  function placeSvgTranslation(group, targetLang) {
+    if (group.labels.some((label) => !label.node || !label.box)) return false;
+    const text = group.translatedText;
+    if (text.length > 600) return false;
+    if (text === group.source) return true;
+    const lines = group.labels;
+    const segments = lines.length > 1 && typeof Intl.Segmenter === 'function'
+      ? [...new Intl.Segmenter(targetLang, { granularity: 'word' }).segment(text)].map((part) => part.segment)
+      : [text];
+    const fits = (label, value) => {
+      label.node.nodeValue = value;
+      const next = svgBox(label.el);
+      if (label.rect) {
+        return containsSvgBox(label.rect.box, next) &&
+          next.y >= label.box.y - 2 && next.y + next.height <= label.box.y + label.box.height + 2;
+      }
+      return containsSvgBox(label.box, next, 1);
+    };
+    // Large responses cannot fit in authored lines; bound synchronous layout work.
+    if (segments.length > 120) return false;
+    let start = 0;
+    for (let row = 0; row < lines.length; row += 1) {
+      const label = lines[row];
+      if (start === segments.length) {
+        label.node.nodeValue = '';
+        continue;
+      }
+      // Greedy wrapping at word boundaries (including dictionary segmentation for Chinese).
+      let end = segments.length;
+      while (end > start && !fits(label, segments.slice(start, end).join('').trim())) end -= 1;
+      if (end === start) return false;
+      start = end;
+      while (start < segments.length && !segments[start].trim()) start += 1;
+    }
+    return start === segments.length;
+  }
+
   function createDOMTranslator(options) {
     const opts = options || {};
     const sendMessage = opts.sendMessage;
@@ -241,6 +424,7 @@
     let mutationDebounceTimer = null;
     let scrollThrottleTimer = null;
     let scrollThrottlePending = false;
+    let svgVisibilityCheckPending = false;
     let flushTimer = null;
     let dynamicTimers = [];
     let scrollListener = null;
@@ -263,6 +447,9 @@
     const textNodeRecords = new WeakMap();
     const activeTextRecords = new Map();
     const elementToTextRecords = new Map();
+
+    const svgDiagrams = new Map();
+    const svgInFlight = new Map();
 
     // Alt + Hover state
     let hoveredAltBlock = null;
@@ -316,7 +503,7 @@
           hadNotranslateClass: Boolean(html.classList && html.classList.contains('notranslate'))
         };
       }
-      if (!savedHtmlAttrs.hadTranslate && !savedHtmlAttrs.hadNotranslateClass) {
+      if (savedHtmlAttrs.translate?.toLowerCase() !== 'no' && !savedHtmlAttrs.hadNotranslateClass) {
         html.setAttribute('data-wt-guard', '1');
       }
       html.setAttribute('lang', getTargetHtmlLang());
@@ -364,6 +551,9 @@
       recordsById.forEach((rec) => {
         if (rec.status === targetStatus) count += 1;
       });
+      for (const diagram of svgDiagrams.values()) {
+        for (const group of diagram.groups) if (group.status === targetStatus) count += 1;
+      }
       return count;
     }
 
@@ -386,7 +576,8 @@
     }
 
     function getTotalCount() {
-      return settings.displayMode === 'bilingual' ? recordsById.size : activeTextRecords.size;
+      const htmlCount = settings.displayMode === 'bilingual' ? recordsById.size : activeTextRecords.size;
+      return htmlCount + [...svgDiagrams.values()].reduce((n, diagram) => n + diagram.groups.length, 0);
     }
 
     function getStatus() {
@@ -792,6 +983,7 @@
         scrollThrottleTimer = null;
       }
       scrollThrottlePending = false;
+      svgVisibilityCheckPending = false;
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -876,7 +1068,9 @@
     }
 
     function renderAnyRecord(record) {
-      if (record.kind === 'text') {
+      if (record.kind === 'svg') {
+        renderSvgDiagram(record.diagram);
+      } else if (record.kind === 'text') {
         renderTextRecord(record);
       } else {
         renderBlockRecord(record);
@@ -888,6 +1082,7 @@
 
       const cacheKey = makeCacheKey(settings.engine, settings.sourceLang, settings.targetLang);
       const uncached = [];
+      const svgLeaders = new Map();
 
       for (let i = 0; i < batchRecords.length; i += 1) {
         const rec = batchRecords[i];
@@ -910,6 +1105,19 @@
         } else {
           rec.status = 'loading';
           renderAnyRecord(rec);
+          if (rec.kind === 'svg') {
+            const inFlight = svgInFlight.get(textKey);
+            // The other responsive layout may already have requested this label.
+            if (inFlight && !svgLeaders.has(textKey)) {
+              inFlight.push(rec);
+              continue;
+            }
+            if (!inFlight) {
+              const waiting = [];
+              svgInFlight.set(textKey, waiting);
+              svgLeaders.set(textKey, waiting);
+            }
+          }
           uncached.push(rec);
         }
       }
@@ -933,6 +1141,29 @@
           uniqueTexts.push(rec.sourceText);
         }
         group.push(rec);
+      }
+      for (const [srcText, group] of groupMap) {
+        const key = makeTextCacheKey(settings.engine, settings.sourceLang, settings.targetLang, srcText);
+        const waiting = svgLeaders.get(key);
+        if (waiting) {
+          groupMap.set(srcText, waiting);
+          for (const rec of group) waiting.push(rec);
+        }
+      }
+
+      // groupMap contains the live array of waiters, not just the records
+      // originally sent in this batch. Responsive copies can join during await.
+      function failGroup(records, message) {
+        for (const rec of records) {
+          rec.status = 'error';
+          rec.errorMessage = message;
+          renderAnyRecord(rec);
+        }
+      }
+
+      function failBatch(message) {
+        lastError = message;
+        for (const records of groupMap.values()) failGroup(records, message);
       }
 
       try {
@@ -980,12 +1211,7 @@
               }
             } else {
               batchLastErr = '空译文';
-              for (let j = 0; j < recsInGroup.length; j += 1) {
-                const rec = recsInGroup[j];
-                rec.status = 'error';
-                rec.errorMessage = '空译文';
-                renderAnyRecord(rec);
-              }
+              failGroup(recsInGroup, batchLastErr);
             }
           }
 
@@ -995,22 +1221,15 @@
             lastError = null;
           }
         } else {
-          const errMsg = (res && res.error) || '翻译请求失败';
-          lastError = errMsg;
-          for (let i = 0; i < uncached.length; i += 1) {
-            uncached[i].status = 'error';
-            uncached[i].errorMessage = errMsg;
-            renderAnyRecord(uncached[i]);
-          }
+          failBatch((res && res.error) || '翻译请求失败');
         }
       } catch (err) {
         if (targetRunId !== runId || !isPageTranslated) return;
-        const errMsg = err && err.message ? err.message : String(err);
-        lastError = errMsg;
-        for (let i = 0; i < uncached.length; i += 1) {
-          uncached[i].status = 'error';
-          uncached[i].errorMessage = errMsg;
-          renderAnyRecord(uncached[i]);
+        failBatch(err && err.message ? err.message : String(err));
+      } finally {
+        for (const [key, waiters] of svgLeaders) {
+          // A completed older run must not delete a new run's request.
+          if (svgInFlight.get(key) === waiters) svgInFlight.delete(key);
         }
       }
     }
@@ -1031,6 +1250,7 @@
           } else if (activeBatches === 0 && getTranslatedCount() === 0 && getErrorCount() > 0) {
             isPageTranslated = false;
             teardownObserver();
+            // Keep failed SVG records visible in status until restore or retry.
             restorePageLanguageGuards();
           }
 
@@ -1122,7 +1342,94 @@
       );
     }
 
-    function scanDynamicNodes(targetRunId) {
+    function resetSvgDiagram(diagram) {
+      for (const group of diagram.groups) {
+        for (const label of group.labels) {
+          const node = label.node;
+          if (node && diagram.written.has(node) && node.nodeValue === diagram.written.get(node)) {
+            node.nodeValue = label.original;
+          }
+        }
+      }
+      diagram.written.clear();
+      diagram.legend?.remove();
+      diagram.legend = null;
+    }
+
+    function clearSvgDiagrams() {
+      svgDiagrams.forEach(resetSvgDiagram);
+      svgDiagrams.clear();
+      svgInFlight.clear();
+    }
+
+    function renderSvgDiagram(diagram) {
+      if (svgDiagrams.get(diagram.svg) !== diagram || diagram.rendered || diagram.dirty ||
+          !isVisibleSvgElement(diagram.svg) ||
+          diagram.groups.some((g) => g.status === 'idle' || g.status === 'loading')) return;
+      diagram.rendered = true;
+      const translated = diagram.groups.filter((g) => g.status === 'translated' && g.translatedText !== g.source);
+      if (!translated.length) return;
+      if (settings.displayMode === 'replace' && translated.every((g) => placeSvgTranslation(g, settings.targetLang))) {
+        for (const group of translated) {
+          for (const label of group.labels) diagram.written.set(label.node, label.node.nodeValue);
+        }
+        return;
+      }
+      // Atomic fallback: do not leave a diagram half-replaced if one label would overflow.
+      if (settings.displayMode === 'replace') {
+        for (const group of translated) {
+          for (const label of group.labels) if (label.node) label.node.nodeValue = label.original;
+        }
+      }
+      const legend = document.createElement('ol');
+      legend.className = 'wt-translated-block wt-svg-legend wt-style-default';
+      legend.setAttribute('lang', getTargetHtmlLang());
+      for (const group of translated) {
+        const item = document.createElement('li');
+        // The original label makes the mapping unambiguous even in non-linear diagrams.
+        item.textContent = group.source + ' → ' + group.translatedText;
+        legend.appendChild(item);
+      }
+      let anchor = diagram.svg;
+      while (anchor.parentElement?.namespaceURI === SVG_NS) anchor = anchor.parentElement;
+      anchor.after(legend);
+      diagram.legend = legend;
+    }
+
+    function scanSvgDiagrams(targetRunId, checkDescendants = false) {
+      let tracked = 0;
+      for (const [svg, diagram] of svgDiagrams) {
+        if (!diagram.dirty && isVisibleSvgElement(svg) && !isExcludedElement(svg, SVG_SKIP_SELECTOR) &&
+            (!checkDescendants || sameSvgLabelCandidates(diagram.candidates, collectSvgLabelCandidates(svg)))) {
+          continue;
+        }
+        resetSvgDiagram(diagram);
+        svgDiagrams.delete(svg);
+        tracked += 1;
+        pendingQueue = pendingQueue.filter((rec) => rec.diagram !== diagram);
+      }
+      for (const svg of document.querySelectorAll('svg')) {
+        if (svgDiagrams.has(svg) || svg.namespaceURI !== SVG_NS || isExcludedElement(svg, SVG_SKIP_SELECTOR) ||
+            !isVisibleSvgElement(svg)) continue;
+        const candidates = collectSvgLabelCandidates(svg);
+        const labels = collectSvgLabels(candidates);
+        if (!labels.length) continue;
+        const diagram = { svg, candidates, groups: groupSvgLabels(svg, labels), written: new Map(), legend: null };
+        svgDiagrams.set(svg, diagram);
+        for (const group of diagram.groups) {
+          Object.assign(group, { kind: 'svg', diagram, element: svg, sourceText: group.source, status: 'idle' });
+          const key = makeTextCacheKey(settings.engine, settings.sourceLang, settings.targetLang, group.source);
+          const cached = textTranslationCache.get(key);
+          if (cached) applyCachedResult(group, cached);
+          else enqueueRecord(group, targetRunId, isInViewportRange(svg, 700));
+        }
+        renderSvgDiagram(diagram);
+        tracked += diagram.groups.length;
+      }
+      return tracked;
+    }
+
+    function scanDynamicNodes(targetRunId, checkSvgDescendants = false) {
       if (!isPageTranslated || targetRunId !== runId) return;
       const root = document.body || document.documentElement;
       if (!root) return;
@@ -1220,6 +1527,7 @@
         }
       }
 
+      newlyTracked += scanSvgDiagrams(targetRunId, checkSvgDescendants);
       if (newlyTracked > 0) {
         emitStatus();
       }
@@ -1270,10 +1578,25 @@
           for (let i = 0; i < mutations.length; i += 1) {
             const mutation = mutations[i];
             if (mutation && mutation.type === 'characterData') {
-              handleCharacterDataMutation(mutation);
+              if (mutation.target.parentElement?.namespaceURI === SVG_NS) {
+                const svg = mutation.target.parentElement.closest('svg');
+                const diagram = svgDiagrams.get(svg);
+                if (!diagram || !diagram.written.has(mutation.target) ||
+                    diagram.written.get(mutation.target) !== mutation.target.nodeValue) {
+                  if (diagram && (diagram.written.has(mutation.target) ||
+                      !diagram.groups.some((g) => g.labels.some((l) => l.node === mutation.target &&
+                        l.original === mutation.target.nodeValue)))) diagram.dirty = true;
+                  if (!diagram || diagram.dirty) shouldScan = true;
+                }
+              } else {
+                handleCharacterDataMutation(mutation);
+              }
               continue;
             }
             if (!isOwnMutationRecord(mutation)) {
+              const svg = mutation.target.closest?.('svg');
+              const diagram = svgDiagrams.get(svg);
+              if (diagram) diagram.dirty = true;
               shouldScan = true;
             }
           }
@@ -1284,7 +1607,7 @@
           }
           mutationDebounceTimer = setTimeout(() => {
             mutationDebounceTimer = null;
-            scanDynamicNodes(targetRunId);
+            scanDynamicNodes(targetRunId, true);
           }, 80);
         });
 
@@ -1299,6 +1622,7 @@
               'style',
               'class',
               'open',
+              'translate',
               'aria-expanded',
               'data-state',
               'data-open'
@@ -1310,7 +1634,7 @@
       }
 
       if (typeof global.addEventListener === 'function') {
-        const runScrollSweep = () => {
+        const runScrollSweep = (checkSvgDescendants) => {
           if (!isPageTranslated || targetRunId !== runId) return;
           const queueSnapshot = pendingQueue.slice();
           for (let i = 0; i < queueSnapshot.length; i += 1) {
@@ -1321,27 +1645,30 @@
               promoteRecordToFront(rec, targetRunId);
             }
           }
-          scanDynamicNodes(targetRunId);
+          scanDynamicNodes(targetRunId, checkSvgDescendants);
         };
 
-        const handleScrollOrResize = () => {
+        const handleScrollOrResize = (checkSvgDescendants) => {
           if (!isPageTranslated || targetRunId !== runId) return;
           if (scrollThrottleTimer) {
             scrollThrottlePending = true;
+            svgVisibilityCheckPending ||= checkSvgDescendants;
             return;
           }
-          runScrollSweep();
+          runScrollSweep(checkSvgDescendants);
           scrollThrottleTimer = setTimeout(() => {
             scrollThrottleTimer = null;
             if (scrollThrottlePending) {
+              const checkSvgDescendants = svgVisibilityCheckPending;
               scrollThrottlePending = false;
-              runScrollSweep();
+              svgVisibilityCheckPending = false;
+              runScrollSweep(checkSvgDescendants);
             }
           }, 100);
         };
 
-        scrollListener = handleScrollOrResize;
-        resizeListener = handleScrollOrResize;
+        scrollListener = () => handleScrollOrResize(false);
+        resizeListener = () => handleScrollOrResize(true);
         global.addEventListener('scroll', scrollListener, { passive: true, capture: true });
         global.addEventListener('resize', resizeListener, { passive: true });
       }
@@ -1410,6 +1737,7 @@
         }
       }
 
+      scanSvgDiagrams(currentRunId);
       setupDynamicObservers(currentRunId);
       emitStatus();
       return getStatus();
@@ -1463,6 +1791,7 @@
         }
       }
 
+      scanSvgDiagrams(currentRunId);
       setupDynamicObservers(currentRunId);
       emitStatus();
       return getStatus();
@@ -1506,6 +1835,7 @@
       runId += 1;
       const currentRunId = runId;
       teardownObserver();
+      clearSvgDiagrams();
       lastError = null;
       isPageTranslated = true;
       applyPageLanguageGuards();
@@ -1522,6 +1852,7 @@
       lastError = null;
       teardownObserver();
       clearAltHighlight();
+      clearSvgDiagrams();
       restorePageLanguageGuards();
 
       restoreAllTextNodes();
