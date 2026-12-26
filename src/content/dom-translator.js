@@ -430,7 +430,11 @@
     let scrollListener = null;
     let resizeListener = null;
     let observedTargetSet = new WeakSet();
-    let pendingQueue = [];
+    // Ordered sets preserve FIFO within a priority without scanning or splicing the backlog.
+    const visibleQueue = new Set();
+    const backgroundQueue = new Set();
+    const isQueued = record => visibleQueue.has(record) || backgroundQueue.has(record);
+    const pendingCount = () => visibleQueue.size + backgroundQueue.size;
     let activeBatches = 0;
     let flushScheduled = false;
     let lastError = null;
@@ -458,7 +462,7 @@
     function getActiveModelId(engineName) {
       const eng = engineName || settings.engine || 'google-free';
       if (eng === 'loom') {
-        return (settings.loomConfig && settings.loomConfig.model) || '';
+        return JSON.stringify([settings.loomConfig?.provider, settings.loomConfig?.model]);
       }
       if (eng === 'codex') {
         return (settings.codexConfig && settings.codexConfig.model) || '';
@@ -562,13 +566,7 @@
     }
 
     function getLoadingCount() {
-      let count = countRecordsByStatus('loading');
-      for (let i = 0; i < pendingQueue.length; i += 1) {
-        if (pendingQueue[i] && pendingQueue[i].status !== 'loading') {
-          count += 1;
-        }
-      }
-      return count;
+      return countRecordsByStatus('loading') + pendingCount();
     }
 
     function getErrorCount() {
@@ -688,8 +686,7 @@
         translatedText: null,
         detectedSourceLang: null,
         status: 'idle',
-        errorMessage: null,
-        highPriority: false
+        errorMessage: null
       };
       textNodeRecords.set(textNode, record);
       activeTextRecords.set(id, record);
@@ -719,7 +716,6 @@
       activeTextRecords.forEach((rec) => {
         rec.status = 'idle';
         rec.errorMessage = null;
-        rec.highPriority = false;
         renderTextRecord(rec);
       });
       activeTextRecords.clear();
@@ -757,7 +753,6 @@
         detectedSourceLang: null,
         status: 'idle',
         errorMessage: null,
-        highPriority: false,
         bilingualNode: null,
         replacedNode: null,
         originalWrap: null
@@ -876,7 +871,6 @@
       recordsById.forEach((rec) => {
         rec.status = 'idle';
         rec.errorMessage = null;
-        rec.highPriority = false;
         renderBlockRecord(rec);
       });
 
@@ -1008,7 +1002,8 @@
         resizeListener = null;
       }
       observedTargetSet = new WeakSet();
-      pendingQueue = [];
+      visibleQueue.clear();
+      backgroundQueue.clear();
       activeBatches = 0;
       flushScheduled = false;
     }
@@ -1023,48 +1018,32 @@
       }, 24);
     }
 
-    function insertHighPriorityRecord(record) {
-      record.highPriority = true;
-      let insertIdx = pendingQueue.length;
-      for (let i = 0; i < pendingQueue.length; i += 1) {
-        if (!pendingQueue[i].highPriority) {
-          insertIdx = i;
-          break;
-        }
-      }
-      pendingQueue.splice(insertIdx, 0, record);
-    }
-
     function promoteRecordToFront(record, targetRunId) {
-      if (!record || targetRunId !== runId || !isPageTranslated) return;
-      if (record.status !== 'idle') return;
-      const existingIdx = pendingQueue.indexOf(record);
-      if (existingIdx !== -1) {
-        if (record.highPriority) return;
-        pendingQueue.splice(existingIdx, 1);
-        insertHighPriorityRecord(record);
-        scheduleBatchFlush(targetRunId);
-        return;
-      }
-      enqueueRecord(record, targetRunId, true);
+      if (record?.status === 'idle') enqueueRecord(record, targetRunId, true);
     }
 
     function enqueueRecord(record, targetRunId, highPriority) {
       if (!record || targetRunId !== runId || !isPageTranslated) return;
-      if (record.status === 'loading' || record.status === 'translated') return;
-      if (pendingQueue.indexOf(record) !== -1) {
-        if (highPriority && !record.highPriority) {
-          promoteRecordToFront(record, targetRunId);
-        }
-        return;
-      }
+      if (record.status === 'loading' || record.status === 'translated' || visibleQueue.has(record)) return;
       if (highPriority) {
-        insertHighPriorityRecord(record);
+        backgroundQueue.delete(record);
+        visibleQueue.add(record);
       } else {
-        record.highPriority = false;
-        pendingQueue.push(record);
+        backgroundQueue.add(record);
       }
       scheduleBatchFlush(targetRunId);
+    }
+
+    function takeBatch() {
+      const batch = [];
+      for (const queue of [visibleQueue, backgroundQueue]) {
+        for (const record of queue) {
+          queue.delete(record);
+          batch.push(record);
+          if (batch.length === BATCH_SIZE) return batch;
+        }
+      }
+      return batch;
     }
 
     function renderAnyRecord(record) {
@@ -1237,15 +1216,15 @@
     function pumpBatchQueue(targetRunId) {
       if (targetRunId !== runId || !isPageTranslated) return;
 
-      while (activeBatches < MAX_CONCURRENT_BATCHES && pendingQueue.length > 0) {
-        const batch = pendingQueue.splice(0, BATCH_SIZE);
+      while (activeBatches < MAX_CONCURRENT_BATCHES && pendingCount() > 0) {
+        const batch = takeBatch();
         activeBatches += 1;
         processSingleBatch(batch, targetRunId).finally(() => {
           if (targetRunId !== runId) return;
           activeBatches = Math.max(0, activeBatches - 1);
           if (!isPageTranslated) return;
 
-          if (pendingQueue.length > 0) {
+          if (pendingCount() > 0) {
             pumpBatchQueue(targetRunId);
           } else if (activeBatches === 0 && getTranslatedCount() === 0 && getErrorCount() > 0) {
             isPageTranslated = false;
@@ -1406,7 +1385,10 @@
         resetSvgDiagram(diagram);
         svgDiagrams.delete(svg);
         tracked += 1;
-        pendingQueue = pendingQueue.filter((rec) => rec.diagram !== diagram);
+        for (const group of diagram.groups) {
+          visibleQueue.delete(group);
+          backgroundQueue.delete(group);
+        }
       }
       for (const svg of document.querySelectorAll('svg')) {
         if (svgDiagrams.has(svg) || svg.namespaceURI !== SVG_NS || isExcludedElement(svg, SVG_SKIP_SELECTOR) ||
@@ -1446,7 +1428,7 @@
           if (
             existing &&
             recordsById.has(existing.id) &&
-            (existing.status !== 'idle' || pendingQueue.indexOf(existing) !== -1)
+            (existing.status !== 'idle' || isQueued(existing))
           ) {
             continue;
           }
@@ -1488,7 +1470,7 @@
           if (
             existing &&
             activeTextRecords.has(existing.id) &&
-            (existing.status !== 'idle' || pendingQueue.indexOf(existing) !== -1)
+            (existing.status !== 'idle' || isQueued(existing))
           ) {
             continue;
           }
@@ -1636,10 +1618,8 @@
       if (typeof global.addEventListener === 'function') {
         const runScrollSweep = (checkSvgDescendants) => {
           if (!isPageTranslated || targetRunId !== runId) return;
-          const queueSnapshot = pendingQueue.slice();
-          for (let i = 0; i < queueSnapshot.length; i += 1) {
-            const rec = queueSnapshot[i];
-            if (!rec || rec.status !== 'idle' || rec.highPriority) continue;
+          for (const rec of backgroundQueue) {
+            if (rec.status !== 'idle') continue;
             const el = rec.kind === 'text' ? rec.parentElement : rec.element;
             if (el && isInViewportRange(el, 600)) {
               promoteRecordToFront(rec, targetRunId);
@@ -2295,15 +2275,10 @@
       const prevMode = settings.displayMode;
       const prevCacheKey = makeCacheKey(settings.engine, settings.sourceLang, settings.targetLang);
 
-      settings = Object.assign({}, settings, nextSettings);
-      if (nextSettings.loomConfig) {
-        settings.loomConfig = Object.assign({}, settings.loomConfig || {}, nextSettings.loomConfig);
-      }
-      if (nextSettings.codexConfig) {
-        settings.codexConfig = Object.assign({}, settings.codexConfig || {}, nextSettings.codexConfig);
-      }
-      if (nextSettings.openaiConfig) {
-        settings.openaiConfig = Object.assign({}, settings.openaiConfig || {}, nextSettings.openaiConfig);
+      const previous = settings;
+      settings = { ...previous, ...nextSettings };
+      for (const name of ['loomConfig', 'codexConfig', 'openaiConfig']) {
+        if (nextSettings[name]) settings[name] = { ...previous[name], ...nextSettings[name] };
       }
 
       const nextCacheKey = makeCacheKey(settings.engine, settings.sourceLang, settings.targetLang);

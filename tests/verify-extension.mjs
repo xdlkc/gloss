@@ -3717,6 +3717,50 @@ await runCheck('7. DOM replace Mode In-Place TextNode Replacement', async () => 
     };
   }
 
+  // User edits must supersede outstanding requests, including their finally handlers.
+  {
+    const { pDoc, ctxVm } = await bootPopupVm({
+      search: '', activeTab: { id: 20, url: 'https://example.test/' }
+    });
+    const pending = [];
+    const send = ctxVm.chrome.runtime.sendMessage;
+    ctxVm.chrome.runtime.sendMessage = msg => msg.type === 'TRANSLATE_TEXT'
+      ? new Promise(resolve => pending.push(resolve)) : send(msg);
+    const input = pDoc.getElementById('quickInput');
+    const translate = pDoc.getElementById('quickTranslateBtn');
+    const copy = pDoc.getElementById('copyResultBtn');
+    const result = pDoc.getElementById('quickResultText');
+    const tick = () => new Promise(r => setTimeout(r, 0));
+    const start = text => {
+      input.value = text;
+      input.dispatchEvent({ type: 'input' });
+      assert.equal(translate.disabled, false);
+      translate.dispatchEvent({ type: 'click' });
+      assert.equal(copy.disabled, true);
+    };
+    start('old');
+    start('new');
+    pending[0]({ ok: true, data: { translatedText: 'old result' } });
+    await tick();
+    assert.equal(translate.disabled, true, 'an obsolete finally must not clear the busy state');
+    assert.notEqual(result.textContent, 'old result');
+    pending[1]({ ok: true, data: { translatedText: 'new result' } });
+    await tick();
+    assert.equal(result.textContent, 'new result');
+    assert.equal(copy.disabled, false);
+    start('cleared');
+    pDoc.getElementById('clearTextBtn').dispatchEvent({ type: 'click' });
+    pending[2]({ ok: false, error: 'late failure' });
+    await tick();
+    assert.equal(pDoc.getElementById('quickResultBox').hidden, true);
+    assert.equal(copy.disabled, true);
+    assert.equal(translate.disabled, true);
+    const tab = pDoc.getElementById('tabBtnTranslate');
+    tab.dispatchEvent({ type: 'keydown', bubbles: true, key: 'ArrowLeft' });
+    assert.equal(pDoc.activeElement, pDoc.getElementById('tabBtnWrite'));
+    assert.equal(pDoc.getElementById('paneWrite').hidden, false);
+  }
+
   // Scenario C1: Restricted page (chrome://extensions/) in Popup mode keeps Sider triggers enabled & 4 tabs working
   const restrictedVm = await bootPopupVm({
     search: '',

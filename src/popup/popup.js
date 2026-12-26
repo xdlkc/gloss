@@ -359,6 +359,8 @@
     statusPollTimers: [],
     isPageBusy: false,
     isQuickTranslating: false,
+    quickRevision: 0,
+    settingsRevision: 0,
     lastQuickTranslatedText: '',
     history: [],
     chatMessages: [],
@@ -1391,6 +1393,7 @@
       const active = btn.getAttribute('data-workspace-tab') === target;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
     });
 
     if (el.paneTranslate) el.paneTranslate.hidden = target !== 'translate';
@@ -1411,17 +1414,21 @@
   }
 
   async function savePartialSettings(partial) {
+    if (['sourceLang', 'targetLang', 'engine', 'loomConfig', 'openaiConfig', 'codexConfig']
+      .some(key => key in partial)) invalidateQuickTranslation();
+    const revision = ++state.settingsRevision;
     state.settings = mergeSettings(state.settings, partial);
     const res = await sendRuntimeMessage({
       type: (WT.MESSAGE_TYPES && WT.MESSAGE_TYPES.SAVE_SETTINGS) || 'SAVE_SETTINGS',
       payload: partial
     });
+    if (revision !== state.settingsRevision) return;
     if (res?.ok && res.data) {
       state.settings = mergeSettings(state.settings, res.data);
     } else if (typeof WT.saveSettings === 'function') {
       try {
         const merged = await WT.saveSettings(partial);
-        if (merged) state.settings = mergeSettings(state.settings, merged);
+        if (merged && revision === state.settingsRevision) state.settings = mergeSettings(state.settings, merged);
       } catch (_) {}
     }
     renderEngineBadge();
@@ -1708,20 +1715,36 @@
     return LANG_SHORT_LABELS[code] || code;
   }
 
+  function setQuickBusy(busy) {
+    state.isQuickTranslating = busy;
+    if (el.quickTranslateBtn) el.quickTranslateBtn.disabled = busy || !el.quickInput?.value.trim();
+    if (el.quickTranslateBtnText) el.quickTranslateBtnText.textContent = busy ? '翻译中…' : '翻译';
+    el.quickResultBox?.setAttribute('aria-busy', String(busy));
+    const disabled = busy || !state.lastQuickTranslatedText;
+    if (el.copyResultBtn) el.copyResultBtn.disabled = disabled;
+    if (el.speakResultBtn) el.speakResultBtn.disabled = disabled;
+  }
+
+  function invalidateQuickTranslation() {
+    ++state.quickRevision;
+    state.lastQuickTranslatedText = '';
+    if (window.speechSynthesis?.speaking) window.speechSynthesis.cancel();
+    if (el.speakResultText) el.speakResultText.textContent = '朗读';
+    el.speakResultBtn?.classList.remove('is-active');
+    if (el.quickResultBox) el.quickResultBox.hidden = true;
+    if (el.quickResultText) el.quickResultText.textContent = '';
+    if (el.detectedLangPill) el.detectedLangPill.textContent = '';
+    if (el.resultEnginePill) el.resultEnginePill.textContent = '';
+    setQuickBusy(false);
+  }
+
   async function translateQuickText(saveHistory) {
     if (!el.quickInput) return;
     const text = el.quickInput.value.trim();
     if (!text || state.isQuickTranslating) return;
-
-    if (typeof window !== 'undefined' && window.speechSynthesis && window.speechSynthesis.speaking) {
-      window.speechSynthesis.cancel();
-      if (el.speakResultText) el.speakResultText.textContent = '朗读';
-      if (el.speakResultBtn) el.speakResultBtn.classList.remove('is-active');
-    }
-
-    state.isQuickTranslating = true;
-    if (el.quickTranslateBtn) el.quickTranslateBtn.disabled = true;
-    if (el.quickTranslateBtnText) el.quickTranslateBtnText.textContent = '翻译中...';
+    invalidateQuickTranslation();
+    const revision = state.quickRevision;
+    setQuickBusy(true);
     if (el.quickResultBox) el.quickResultBox.hidden = false;
     if (el.quickErrorText) el.quickErrorText.hidden = true;
     if (el.quickResultText) {
@@ -1742,7 +1765,8 @@
         }
       });
 
-      if (res?.ok && res.data) {
+      if (revision !== state.quickRevision) return;
+      if (res?.ok && res.data?.translatedText?.trim()) {
         const { translatedText, detectedSourceLang, engine } = res.data;
         state.lastQuickTranslatedText = translatedText || '';
         if (el.detectedLangPill) {
@@ -1766,9 +1790,7 @@
         }
       }
     } finally {
-      state.isQuickTranslating = false;
-      if (el.quickTranslateBtn) el.quickTranslateBtn.disabled = false;
-      if (el.quickTranslateBtnText) el.quickTranslateBtnText.textContent = '翻译';
+      if (revision === state.quickRevision) setQuickBusy(false);
     }
   }
 
@@ -1798,7 +1820,7 @@
   }
 
   function handleSpeakResult() {
-    const text = state.lastQuickTranslatedText || (el.quickResultText ? el.quickResultText.textContent.trim() : '');
+    const text = state.lastQuickTranslatedText;
     if (!text || typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') return;
 
     if (window.speechSynthesis.speaking) {
@@ -1904,8 +1926,10 @@
       const loadIntoQuick = () => {
         if (!el.quickInput) return;
         el.quickInput.value = item.text || '';
+        invalidateQuickTranslation();
         updateCharCounter();
         state.lastQuickTranslatedText = item.translatedText || '';
+        setQuickBusy(false);
         if (el.quickResultBox) el.quickResultBox.hidden = false;
         if (el.quickErrorText) el.quickErrorText.hidden = true;
         if (el.quickResultText) {
@@ -2940,6 +2964,17 @@
     }
 
     if (el.workspaceTabs) {
+      el.workspaceTabs.addEventListener('keydown', (event) => {
+        if (event.isComposing || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const tabs = Array.from(el.workspaceTabs.querySelectorAll('[data-workspace-tab]'));
+        const index = tabs.indexOf(event.target);
+        if (index < 0) return;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+          (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+        event.preventDefault();
+        switchWorkspaceTab(tabs[next].getAttribute('data-workspace-tab'));
+        tabs[next].focus();
+      });
       el.workspaceTabs.addEventListener('click', (event) => {
         const btn = event.target?.closest ? event.target.closest('[data-workspace-tab]') : null;
         if (!btn) return;
@@ -2970,10 +3005,13 @@
 
       state.settings.targetLang = targetLang;
       renderTargetLangControls();
-      await savePartialSettings({ targetLang });
+      const saved = savePartialSettings({ targetLang });
+      const revision = state.quickRevision;
+      await saved;
+      if (state.settings.targetLang !== targetLang) return;
       await notifyPageModeChange({ forceRetranslate: true });
 
-      if (el.quickInput && el.quickInput.value.trim()) {
+      if (revision === state.quickRevision && el.quickInput?.value.trim()) {
         await translateQuickText(false);
       }
     };
@@ -3115,9 +3153,12 @@
     }
 
     if (el.quickInput) {
-      el.quickInput.addEventListener('input', updateCharCounter);
+      el.quickInput.addEventListener('input', () => {
+        invalidateQuickTranslation();
+        updateCharCounter();
+      });
       el.quickInput.addEventListener('keydown', (event) => {
-        if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') {
           event.preventDefault();
           translateQuickText(true);
         }
@@ -3128,11 +3169,7 @@
       el.clearTextBtn.addEventListener('click', () => {
         if (!el.quickInput) return;
         el.quickInput.value = '';
-        state.lastQuickTranslatedText = '';
-        if (el.quickResultBox) el.quickResultBox.hidden = true;
-        if (typeof window !== 'undefined' && window.speechSynthesis && window.speechSynthesis.speaking) {
-          window.speechSynthesis.cancel();
-        }
+        invalidateQuickTranslation();
         updateCharCounter();
         if (typeof el.quickInput.focus === 'function') el.quickInput.focus();
       });
@@ -3144,7 +3181,7 @@
 
     if (el.copyResultBtn) {
       el.copyResultBtn.addEventListener('click', async () => {
-        const text = state.lastQuickTranslatedText || (el.quickResultText ? el.quickResultText.textContent.trim() : '');
+        const text = state.lastQuickTranslatedText;
         const ok = await copyToClipboard(text);
         if (ok) {
           if (el.copyResultText) el.copyResultText.textContent = '已复制';
@@ -3451,6 +3488,7 @@
     renderPopupChatQuote();
     renderPopupChatList();
     updateCharCounter();
+    setQuickBusy(false);
 
     await loadSettings();
     populateSourceLanguages();
